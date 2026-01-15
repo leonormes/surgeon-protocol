@@ -1,0 +1,9 @@
+# .surgeonignore
+.venv/
+dist/
+build/
+*.log
+legacy_code/
+temp_scripts/
+helm/
+k8s-monitoring-helm/

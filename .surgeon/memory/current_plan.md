@@ -1,3 +1,8 @@
+I've updated `src/surgeon/main.py` to support scanning multiple root directories (submodules) via a new `--roots` argument for the `map` and `index` commands.
+
+Since I don't have write access to your filesystem, please overwrite `src/surgeon/main.py` with the following content:
+
+```python
 # /// script
 # requires-python = ">=3.10"
 # dependencies = [
@@ -145,11 +150,19 @@ def call_gemini(system_prompt_path, user_input, context_files=[], vector_context
         print("Error: 'gemini' executable not found in PATH.")
         sys.exit(1)
 
-def get_files(extensions=["*.rs", "*.ts", "*.js", "*.py", "*.tf", "*.go", "*.md"]):
+def get_files(extensions=["*.rs", "*.ts", "*.js", "*.py", "*.tf", "*.go", "*.md"], roots=None):
     """Helper to gather project files."""
+    if roots is None:
+        roots = ["."]
     files = []
-    for ext in extensions:
-        files.extend(glob.glob(f"**/{ext}", recursive=True))
+    for root in roots:
+        for ext in extensions:
+            if root == ".":
+                pattern = f"**/{ext}"
+            else:
+                pattern = os.path.join(root, "**", ext)
+            files.extend(glob.glob(pattern, recursive=True))
+            
     # Filter ignored directories
     return [f for f in files if ".surgeon" not in f and "/." not in f and "node_modules" not in f and "target" not in f and "venv" not in f]
 
@@ -166,7 +179,7 @@ def cmd_init(args):
 
 def cmd_map(args):
     print("Librarian is generating the Architecture Skeleton...")
-    files = get_files()
+    files = get_files(roots=args.roots)
     output = call_gemini(
         os.path.join(PROMPTS_DIR, "librarian.txt"),
         "Generate the Architecture Skeleton.",
@@ -181,7 +194,7 @@ def cmd_index(args):
     """Builds/Updates the Vector Index."""
     print("Librarian is building the Semantic Index (Vector Search)...")
     collection = get_vector_db()
-    files = get_files()
+    files = get_files(roots=args.roots)
 
     count = 0
     for file_path in files:
@@ -330,8 +343,12 @@ def main():
     subparsers = parser.add_subparsers(dest="command")
 
     subparsers.add_parser("init", help="Initialize the .surgeon directory")
-    subparsers.add_parser("map", help="Generate the Architecture Skeleton")
-    subparsers.add_parser("index", help="Build the Vector Index")
+    
+    map_parser = subparsers.add_parser("map", help="Generate the Architecture Skeleton")
+    map_parser.add_argument("--roots", nargs="*", default=["."], help="List of root directories to scan")
+    
+    index_parser = subparsers.add_parser("index", help="Build the Vector Index")
+    index_parser.add_argument("--roots", nargs="*", default=["."], help="List of root directories to scan")
     
     plan_parser = subparsers.add_parser("plan", help="Create an implementation plan")
     plan_parser.add_argument("task", nargs="?", help="The task description")
@@ -353,3 +370,12 @@ def main():
 
 if __name__ == "__main__":
     main()
+```
+
+### Usage
+You can now specify multiple root directories or submodules:
+
+```bash
+uv run surgeon.py map --roots . ../my-submodule /tmp/other-project
+uv run surgeon.py index --roots . ../my-submodule
+```
