@@ -9,3 +9,4 @@ wheels/
 # Virtual environments
 .venv
 .surgeon/vector_db
+.surgeon/outputs

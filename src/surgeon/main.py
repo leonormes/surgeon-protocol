@@ -74,13 +74,20 @@ Context: You have the Architecture Map (for types) and the specific Target Files
 
 Strict Constraints:
 1. Adhere to the Types in the Map.
-2. NO defensive programming (guards) if the Type System handles it.
-3. OUTPUT FORMAT: STRICTLY Unified Diff format.
-   - Start immediately with standard git headers: `diff --git a/path/to/file b/path/to/file`
-   - Use `--- a/path/to/file` and `+++ b/path/to/file`
-   - Use standard `@@ -start,count +start,count @@` hunk headers.
-   - Ensure the path names match the input file paths exactly.
-   - DO NOT surround with markdown code blocks (```). Output RAW diff text only.
+2. OUTPUT FORMAT: STRICTLY SEARCH/REPLACE BLOCKS.
+   - For each change, provide a block in this exact format:
+   
+<<<< FILE: path/to/file
+[Exact content to replace]
+====
+[New content to replace with]
+>>>>
+
+   - The "SEARCH" block (between <<<< and ====) must match the existing file content EXACTLY, line by line, character by character.
+   - Include enough context (3-5 lines) in the SEARCH block to ensure uniqueness.
+   - Do NOT omit lines in the SEARCH block with "..." unless strictly necessary.
+   - Output multiple blocks for multiple changes.
+   - DO NOT surround with markdown code blocks (```).
 """,
         "architect.txt": """
 Role: You are a Senior Systems Architect.
@@ -95,7 +102,7 @@ Output: Start with STATUS: [PASS] or STATUS: [FAIL]. List violations if FAIL.
     
     for name, content in prompts.items():
         path = os.path.join(PROMPTS_DIR, name)
-        # We overwrite specialist.txt to ensure the new Diff instructions are applied
+        # We overwrite specialist.txt to ensure the new Search/Replace instructions are applied
         if name == "specialist.txt" or not os.path.exists(path):
             with open(path, "w") as f:
                 f.write(content.strip())
@@ -279,18 +286,14 @@ def cmd_act(args):
     
     # OUTPUT CLEANING: Extract Diff if wrapped in markdown
     if output:
-        clean_output = output
-        # Case 1: Wrapped in ```diff ... ```
-        diff_pattern = r"```diff\n(.*?)\n```"
-        match = re.search(diff_pattern, output, re.DOTALL)
+        clean_output = output.strip()
+        
+        # 1. Try to unwrap markdown code blocks first
+        # Regex handles ```diff, ```git, or just ```
+        code_block_pattern = r"```(?:\w+)?\n(.*?)```"
+        match = re.search(code_block_pattern, output, re.DOTALL)
         if match:
             clean_output = match.group(1)
-        else:
-            # Case 2: Wrapped in generic ``` ... ```
-            code_pattern = r"```\n(.*?)\n```"
-            match_generic = re.search(code_pattern, output, re.DOTALL)
-            if match_generic:
-                clean_output = match_generic.group(1)
 
         with open(PATCH_FILE, "w") as f:
             f.write(clean_output)
@@ -314,24 +317,64 @@ def cmd_review(args):
     print("------------------------")
 
 def cmd_apply(args):
-    """Applies the generated patch using git apply."""
+    """Applies the generated changes using Search/Replace blocks."""
     if not os.path.exists(PATCH_FILE):
         print("Error: No patch found at .surgeon/outputs/patch.diff")
         return
 
-    print(f"Applying patch from {PATCH_FILE}...")
-    try:
-        # Check integrity first
-        subprocess.run(["git", "apply", "--check", PATCH_FILE], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    print(f"Applying changes from {PATCH_FILE}...")
+    
+    with open(PATCH_FILE, 'r') as f:
+        patch_content = f.read()
+
+    # Parse blocks
+    # Format:
+    # <<<< FILE: path/to/file
+    # [search content]
+    # ====
+    # [replace content]
+    # >>>>
+    
+    pattern = r"<<<< FILE: (.*?)\n(.*?)====\n(.*?)>>>>"
+    matches = re.findall(pattern, patch_content, re.DOTALL)
+    
+    if not matches:
+        print("No valid Search/Replace blocks found.")
+        print("Checking if it's a legacy git diff...")
+        # Fallback to git apply if it looks like a diff
+        if "diff --git" in patch_content:
+             try:
+                subprocess.run(["git", "apply", PATCH_FILE], check=True)
+                print("Success! Applied as git patch.")
+             except subprocess.CalledProcessError:
+                print("Failed to apply as git patch.")
+        return
+
+    for file_path, search_block, replace_block in matches:
+        file_path = file_path.strip()
         
-        # Apply
-        subprocess.run(["git", "apply", PATCH_FILE], check=True)
-        print("Success! Patch applied to working directory.")
-    except subprocess.CalledProcessError as e:
-        print("Error: Failed to apply patch.")
-        print("This usually means the context lines (line numbers) in the AI diff didn't match perfectly.")
-        print("Try running:  git apply --reject .surgeon/outputs/patch.diff")
-        print("Or manually review the .rej files created.")
+        if not os.path.exists(file_path):
+            print(f"Error: File not found: {file_path}")
+            continue
+            
+        with open(file_path, 'r') as f:
+            content = f.read()
+            
+        # Normalize line endings for matching
+        search_block = search_block.rstrip() # remove trailing newline from block
+        
+        if search_block not in content:
+            print(f"Error: Could not find search block in {file_path}")
+            print(f"--- Search Block ---\n{search_block}\n--------------------")
+            continue
+            
+        new_content = content.replace(search_block, replace_block.rstrip())
+        
+        with open(file_path, 'w') as f:
+            f.write(new_content)
+        print(f"Applied change to {file_path}")
+
+    print("Apply complete.")
 
 def main():
     parser = argparse.ArgumentParser(description="AI Surgical Team Orchestrator")

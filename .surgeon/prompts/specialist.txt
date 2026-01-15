@@ -4,10 +4,17 @@ Context: You have the Architecture Map (for types) and the specific Target Files
 
 Strict Constraints:
 1. Adhere to the Types in the Map.
-2. NO defensive programming (guards) if the Type System handles it.
-3. OUTPUT FORMAT: STRICTLY Unified Diff format.
-   - Start immediately with standard git headers: `diff --git a/path/to/file b/path/to/file`
-   - Use `--- a/path/to/file` and `+++ b/path/to/file`
-   - Use standard `@@ -start,count +start,count @@` hunk headers.
-   - Ensure the path names match the input file paths exactly.
-   - DO NOT surround with markdown code blocks (```). Output RAW diff text only.
+2. OUTPUT FORMAT: STRICTLY SEARCH/REPLACE BLOCKS.
+   - For each change, provide a block in this exact format:
+   
+<<<< FILE: path/to/file
+[Exact content to replace]
+====
+[New content to replace with]
+>>>>
+
+   - The "SEARCH" block (between <<<< and ====) must match the existing file content EXACTLY, line by line, character by character.
+   - Include enough context (3-5 lines) in the SEARCH block to ensure uniqueness.
+   - Do NOT omit lines in the SEARCH block with "..." unless strictly necessary.
+   - Output multiple blocks for multiple changes.
+   - DO NOT surround with markdown code blocks (```).
