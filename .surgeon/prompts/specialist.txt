@@ -13,8 +13,6 @@ Strict Constraints:
 [New content to replace with]
 >>>>
 
-   - The "SEARCH" block (between <<<< and ====) must match the existing file content EXACTLY, line by line, character by character.
+   - The "SEARCH" block (between <<<< and ====) must match the existing file content EXACTLY, line by line.
    - Include enough context (3-5 lines) in the SEARCH block to ensure uniqueness.
-   - Do NOT omit lines in the SEARCH block with "..." unless strictly necessary.
-   - Output multiple blocks for multiple changes.
    - DO NOT surround with markdown code blocks (```).
