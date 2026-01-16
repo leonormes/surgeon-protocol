@@ -306,6 +306,22 @@ INSTRUCTIONS:
                         f.write(f"- {rf}\n")
                 print(f"\n✅ Scout identified targets: {relevant_files}")
                 print(f"🎯 Plan saved to {PLAN_FILE}. Run 'surgeon act' next.")
+
+                # --- AUDIT LOGGING ---
+                try:
+                    current_date = subprocess.check_output(['date']).decode('utf-8').strip()
+                    with open(JOURNAL_FILE, "a") as f:
+                        f.write(f"\n\n## Scout Report: {task}\n")
+                        f.write(f"Date: {current_date}\n\n")
+                        f.write("### Reasoning\n")
+                        # output contains the agent's full response/reasoning
+                        f.write(f"{output}\n\n") 
+                        f.write("### Identified Targets\n")
+                        for rf in relevant_files:
+                            f.write(f"- {rf}\n")
+                    print(f"📝 Audit Report saved to {JOURNAL_FILE}")
+                except Exception as e:
+                    print(f"Warning: Failed to write to journal: {e}")
             else:
                  print("❌ Scout found empty file list.")
         except Exception as e:
