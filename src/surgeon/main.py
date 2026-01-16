@@ -1,9 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = [
-#     "chromadb",
-#     "sentence-transformers",
-# ]
+# dependencies = []
 # ///
 
 import os
@@ -12,8 +9,7 @@ import subprocess
 import argparse
 import glob
 import re
-import chromadb
-from chromadb.utils import embedding_functions
+import shlex
 
 # Configuration
 SURGEON_DIR = ".surgeon"
@@ -21,7 +17,6 @@ CONTEXT_DIR = os.path.join(SURGEON_DIR, "context")
 MEMORY_DIR = os.path.join(SURGEON_DIR, "memory")
 PROMPTS_DIR = os.path.join(SURGEON_DIR, "prompts")
 OUTPUTS_DIR = os.path.join(SURGEON_DIR, "outputs")
-VECTOR_DB_DIR = os.path.join(SURGEON_DIR, "vector_db")
 
 # File Paths
 SKELETON_FILE = os.path.join(CONTEXT_DIR, "architecture_skeleton.md")
@@ -32,40 +27,46 @@ PATCH_FILE = os.path.join(OUTPUTS_DIR, "patch.diff")
 
 def ensure_dirs():
     """Creates the necessary directory structure."""
-    for d in [SURGEON_DIR, CONTEXT_DIR, MEMORY_DIR, PROMPTS_DIR, OUTPUTS_DIR, VECTOR_DB_DIR]:
+    for d in [SURGEON_DIR, CONTEXT_DIR, MEMORY_DIR, PROMPTS_DIR, OUTPUTS_DIR]:
         os.makedirs(d, exist_ok=True)
-
-def get_vector_db():
-    """Initialises the local Vector DB with a default embedding model."""
-    ef = embedding_functions.SentenceTransformerEmbeddingFunction(model_name="all-MiniLM-L6-v2")
-    client = chromadb.PersistentClient(path=VECTOR_DB_DIR)
-    collection = client.get_or_create_collection(name="codebase", embedding_function=ef)
-    return collection
-
-def chunk_file(file_path, content):
-    """Chunks code by double newlines."""
-    chunks = content.split("\n\n")
-    return [c.strip() for c in chunks if len(c.strip()) > 50]
 
 def write_default_prompts():
     """Writes the default 'Surgical Team' prompts."""
     prompts = {
         "librarian.txt": """
 Role: You are The Librarian.
-Objective: Create a Macro-Level Map of the provided codebase.
+Objective: Create a Macro-Level Map of the provided codebase using Tree-sitter MCP tools.
 Instructions:
-1. Project Hierarchy: Tree view of modules.
-2. Interface Map: List ONLY Inputs (Types/Variables) and Outputs (Returns/Exports) for each file.
-3. Dependency Graph: Who calls whom?
-Strict Constraints: IGNORE implementation details. Use { ... } placeholders. Focus on boundaries.
+1. Initialize: Use `register_project_tool` to set up the project context.
+2. Type Registry: Use `get_symbols` on key files (e.g., models, types, interfaces) to extract structs/traits/classes.
+3. Module Graph: Use `get_dependencies` to build the dependency graph.
+4. Output: Generate the "Architecture Skeleton" markdown.
+   - Project Hierarchy
+   - Interface Map (Verified signatures only)
+   - Dependency Graph
+
+Strict Constraints:
+- Do NOT output raw code.
+- Output verified signatures found by the AST.
 """,
-        "orchestrator.txt": """
-Role: You are the Chief Surgeon (Orchestrator).
-Objective: Create a specific Plan of Attack based on the User Request, the Map, and the Journal.
-Instructions:
-1. Analyze the Request against the Architecture Map.
-2. Create a step-by-step implementation plan.
-3. CRITICAL: List the specific file paths needed for this task in a block labeled '## TARGET FILES'.
+        "scout.txt": """
+Role: You are The Scout (Active Retrieval Agent).
+Objective: Locate the specific files required to complete the User's Request.
+
+Capabilities:
+- Tree-sitter Tools: `find_usage` (Call Hierarchy), `get_ast` (Structure/Data Transformation).
+- Bash Tools: `ls`, `fd`, `rg`.
+- File Tools: `read_file` (or `cat`).
+
+Workflow:
+1. Analyze the Request.
+2. Use `find_usage` to trace "Who calls this?".
+3. Use `get_ast` to inspect "How is this built?".
+4. Fallback to `rg` for text literals or comments.
+5. Combine tools as needed to locate the EXACT target files.
+
+Final Output:
+When you have found the files, output: `FOUND: [list of file paths]`.
 """,
         "specialist.txt": """
 Role: You are the Specialist (Worker Agent).
@@ -102,15 +103,14 @@ Output: Start with STATUS: [PASS] or STATUS: [FAIL]. List violations if FAIL.
     
     for name, content in prompts.items():
         path = os.path.join(PROMPTS_DIR, name)
-        # We overwrite specialist.txt to ensure the new Search/Replace instructions are applied
-        if name == "specialist.txt" or not os.path.exists(path):
+        # Force update librarian and scout to ensure new protocol is used, otherwise only create if missing
+        if name in ["librarian.txt", "scout.txt"] or not os.path.exists(path):
             with open(path, "w") as f:
                 f.write(content.strip())
             print(f"Updated prompt: {path}")
 
-def call_gemini(system_prompt_path, user_input, context_files=[], vector_context=""):
-    """Pipes context + prompt to gemini-cli."""
-    
+def call_gemini(system_prompt_path, history, extra_flags=None):
+    """Pipes full chat history to gemini-cli."""
     try:
         with open(system_prompt_path, 'r') as f:
             system_prompt = f.read()
@@ -118,26 +118,22 @@ def call_gemini(system_prompt_path, user_input, context_files=[], vector_context
         print(f"Error: Prompt file {system_prompt_path} not found.")
         return None
 
-    context_buffer = ""
-    if vector_context:
-        context_buffer += f"\n\n--- RELEVANT CODE SNIPPETS (FROM LIBRARIAN) ---\n{vector_context}\n"
+    # Construct the conversation for the CLI
+    full_payload = f"SYSTEM: {system_prompt}\n\n"
+    for msg in history:
+        role = msg['role'].upper()
+        content = msg['content']
+        full_payload += f"{role}: {content}\n\n"
+    
+    full_payload += "MODEL:"
 
-    for file_path in context_files:
-        if os.path.exists(file_path):
-            context_buffer += f"\n\n--- FILE: {file_path} ---\n"
-            try:
-                with open(file_path, 'r') as f:
-                    context_buffer += f.read()
-            except Exception as e:
-                print(f"Warning: Could not read {file_path}: {e}")
-    
-    full_payload = f"SYSTEM INSTRUCTION:\n{system_prompt}\n\nCONTEXT:\n{context_buffer}\n\nUSER REQUEST:\n{user_input}"
-    
-    print("Thinking...")
+    cmd = ['gemini']
+    if extra_flags:
+        cmd.extend(extra_flags)
+
     try:
-        # Assumes 'gemini' accepts input via stdin. Adjust args if your CLI differs.
         result = subprocess.run(
-            ['gemini'], 
+            cmd, 
             input=full_payload.encode('utf-8'), 
             stdout=subprocess.PIPE, 
             stderr=subprocess.PIPE
@@ -147,10 +143,34 @@ def call_gemini(system_prompt_path, user_input, context_files=[], vector_context
             print(f"Gemini CLI Error: {result.stderr.decode('utf-8')}")
             return None
             
-        return result.stdout.decode('utf-8')
+        return result.stdout.decode('utf-8').strip()
     except FileNotFoundError:
         print("Error: 'gemini' executable not found in PATH.")
         sys.exit(1)
+    except Exception as e:
+        print(f"Gemini Error: {e}")
+        sys.exit(1)
+
+def call_gemini_simple(system_prompt_path, user_input, context_files=[], extra_flags=None):
+    """Helper for single-turn commands (map, act, review)."""
+    history = []
+    
+    context_buffer = ""
+    for file_path in context_files:
+        if os.path.exists(file_path):
+            context_buffer += f"\n\n--- FILE: {file_path} ---\n"
+            try:
+                with open(file_path, 'r') as f:
+                    context_buffer += f.read()
+            except Exception as e:
+                print(f"Warning: Could not read {file_path}: {e}")
+    
+    if context_buffer:
+        history.append({"role": "user", "content": f"CONTEXT:\n{context_buffer}\n\nTASK:\n{user_input}"})
+    else:
+        history.append({"role": "user", "content": user_input})
+
+    return call_gemini(system_prompt_path, history, extra_flags=extra_flags)
 
 def get_files(extensions=["*.rs", "*.ts", "*.js", "*.py", "*.tf", "*.go", "*.md"], roots=None):
     """Helper to gather project files."""
@@ -165,7 +185,6 @@ def get_files(extensions=["*.rs", "*.ts", "*.js", "*.py", "*.tf", "*.go", "*.md"
                 pattern = os.path.join(root, "**", ext)
             files.extend(glob.glob(pattern, recursive=True))
             
-    # Filter ignored directories
     return [f for f in files if ".surgeon" not in f and "/." not in f and "node_modules" not in f and "target" not in f and "venv" not in f]
 
 # --- COMMANDS ---
@@ -180,80 +199,123 @@ def cmd_init(args):
     print("Surgeon initialized. Directories and prompts created.")
 
 def cmd_map(args):
-    print("Librarian is generating the Architecture Skeleton...")
-    files = get_files(roots=args.roots)
-    output = call_gemini(
+    print("Librarian is generating the Architecture Skeleton using Tree-sitter (Autonomous)...")
+    
+    # 1. Resolve Absolute Paths for all roots
+    roots = [os.path.abspath(r) for r in args.roots]
+    roots_formatted = "\n".join([f"- {r}" for r in roots])
+    
+    # 2. Dynamic Prompt Construction
+    prompt_override = f"""
+TASK: Generate a Federated Architecture Map for a multi-root workspace.
+
+TARGET ROOTS:
+{roots_formatted}
+
+INSTRUCTIONS:
+1. Initialize: Call `register_project_tool` for EACH of the target roots listed above.
+2. Discovery:
+   - For each root, use `get_symbols` and `get_dependencies`.
+   - Fallback: Use `list_files` if Tree-sitter fails.
+3. Synthesis:
+   - Generate the "Architecture Skeleton" markdown.
+4. Output:
+   - YOU MUST use the `write_file` tool to save the report to: {os.path.abspath(SKELETON_FILE)}
+   - Do not just output the text; write it to disk.
+
+"""
+
+    # 3. Force Tool Usage with Auto-Approval
+    # We pass --approval-mode yolo (or --yolo) to allow the agent to run tools autonomously.
+    output = call_gemini_simple(
         os.path.join(PROMPTS_DIR, "librarian.txt"),
-        "Generate the Architecture Skeleton.",
-        context_files=files
+        prompt_override,
+        context_files=[],
+        extra_flags=["--approval-mode", "yolo"]
     )
-    if output:
+    
+    # Backup: If the agent output text but didn't write the file (or failed to), we try to capture it.
+    if output and not os.path.exists(SKELETON_FILE):
+        print("Agent returned text (writing to file as backup)...")
         with open(SKELETON_FILE, "w") as f:
             f.write(output)
-        print(f"Map generated: {SKELETON_FILE}")
-
-def cmd_index(args):
-    """Builds/Updates the Vector Index."""
-    print("Librarian is building the Semantic Index (Vector Search)...")
-    collection = get_vector_db()
-    files = get_files(roots=args.roots)
-
-    count = 0
-    for file_path in files:
-        try:
-            with open(file_path, 'r') as f:
-                content = f.read()
             
-            chunks = chunk_file(file_path, content)
-            if not chunks: continue
+    print(f"Map generation complete: {SKELETON_FILE}")
 
-            ids = [f"{file_path}:{i}" for i in range(len(chunks))]
-            metadatas = [{"source": file_path} for _ in chunks]
-            
-            collection.upsert(
-                documents=chunks,
-                ids=ids,
-                metadatas=metadatas
-            )
-            count += len(chunks)
-            print(f"Indexed {file_path} ({len(chunks)} chunks)")
-        except Exception as e:
-            print(f"Skipped {file_path}: {e}")
-    print(f"\nIndex complete. {count} chunks stored in {VECTOR_DB_DIR}")
-
-def cmd_plan(args):
+def cmd_scout(args):
+    """The Map-Guided Scout: Uses Tree-sitter & Search tools."""
     task = args.task
     if not task:
         print("Error: Please provide a task description.")
         return
 
-    print("Librarian is searching archives...")
-    collection = get_vector_db()
-    results = collection.query(query_texts=[task], n_results=5)
-    
-    vector_context = ""
-    if results['documents']:
-        for i, doc in enumerate(results['documents'][0]):
-            source = results['metadatas'][0][i]['source']
-            vector_context += f"--- Snippet from {source} ---\n{doc}\n\n"
+    print(f"🕵️  Scout is investigating: '{task}'")
 
-    print("Orchestrator is planning...")
-    output = call_gemini(
-        os.path.join(PROMPTS_DIR, "orchestrator.txt"),
-        task,
-        context_files=[BRAIN_FILE, SKELETON_FILE, JOURNAL_FILE],
-        vector_context=vector_context
+    context_header = ""
+    
+    if os.path.exists(BRAIN_FILE):
+        with open(BRAIN_FILE, "r") as f:
+            context_header += f"\n\n=== PROJECT BRAIN (RULES) ===\n{f.read()}\n"
+    
+    if os.path.exists(SKELETON_FILE):
+        with open(SKELETON_FILE, "r") as f:
+            context_header += f"\n\n=== ARCHITECTURE MAP (THE FOREST) ===\n{f.read()}\n"
+    else:
+        print("⚠️  Warning: No Architecture Map found. Run 'surgeon map' first for smarter searching.")
+
+    # Scout now relies on the CLI's MCP loop to execute the investigation
+    user_prompt = f"""
+CONTEXT:
+{context_header}
+
+TASK:
+{task}
+
+INSTRUCTIONS:
+1. Analyze the ARCHITECTURE MAP to locate relevant modules.
+2. Use Tree-sitter tools (`find_usage`, `get_ast`) and Bash tools (`ls`, `fd`, `rg`) to verify implementation details.
+3. When you have found the files that need changing, output `FOUND: [list of file paths]`.
+"""
+
+    # Enable autonomous loop for Scout too
+    output = call_gemini_simple(
+        os.path.join(PROMPTS_DIR, "scout.txt"), 
+        user_prompt,
+        extra_flags=["--approval-mode", "yolo"]
     )
     
-    if output:
-        with open(PLAN_FILE, "w") as f:
-            f.write(output)
-        print(f"Plan created: {PLAN_FILE}")
-        print("Review the plan. If it looks correct, run 'uv run surgeon.py act'.")
+    if not output:
+        print("Error: No response from Gemini.")
+        return
+        
+    print(f"\n🤖 Agent Report:\n{output}")
+    
+    # Parse output for FOUND list
+    found_match = re.search(r"FOUND:\s*(\[.*?\])", output, re.DOTALL)
+    
+    if found_match:
+        try:
+            files_str = found_match.group(1).strip("[]")
+            relevant_files = [f.strip().strip("'" ).strip('"') for f in files_str.split(",") if f.strip()]
+            
+            if relevant_files:
+                with open(PLAN_FILE, "w") as f:
+                    f.write(f"# Plan for: {task}\n\n")
+                    f.write("## TARGET FILES\n")
+                    for rf in relevant_files:
+                        f.write(f"- {rf}\n")
+                print(f"\n✅ Scout identified targets: {relevant_files}")
+                print(f"🎯 Plan saved to {PLAN_FILE}. Run 'surgeon act' next.")
+            else:
+                 print("❌ Scout found empty file list.")
+        except Exception as e:
+            print(f"Error parsing file list: {e}")
+    else:
+        print("❌ Scout did not output 'FOUND: [...]'.")
 
 def cmd_act(args):
     if not os.path.exists(PLAN_FILE):
-        print("Error: No plan found. Run 'plan' first.")
+        print("Error: No plan found. Run 'scout' first.")
         return
 
     # Parse Plan for Target Files
@@ -271,6 +333,8 @@ def cmd_act(args):
                 clean_line = line.strip().replace("- ", "").replace("* ", "").replace("`", "")
                 if os.path.exists(clean_line):
                     target_files.append(clean_line)
+                else:
+                    print(f"Warning: Target file not found (skipping): {clean_line}")
     
     if not target_files:
         print("Warning: No target files found in Plan. Relying on Skeleton.")
@@ -278,18 +342,15 @@ def cmd_act(args):
         print(f"Specialist targeting: {target_files}")
 
     print("Specialist is coding...")
-    output = call_gemini(
+    output = call_gemini_simple(
         os.path.join(PROMPTS_DIR, "specialist.txt"),
         "Implement the plan.",
         context_files=[SKELETON_FILE, PLAN_FILE] + target_files
     )
     
-    # OUTPUT CLEANING: Extract Diff if wrapped in markdown
+    # OUTPUT CLEANING
     if output:
         clean_output = output.strip()
-        
-        # 1. Try to unwrap markdown code blocks first
-        # Regex handles ```diff, ```git, or just ```
         code_block_pattern = r"```(?:\w+)?\n(.*?)```"
         match = re.search(code_block_pattern, output, re.DOTALL)
         if match:
@@ -306,7 +367,7 @@ def cmd_review(args):
         return
 
     print("Architect is reviewing...")
-    output = call_gemini(
+    output = call_gemini_simple(
         os.path.join(PROMPTS_DIR, "architect.txt"),
         "Review this code.",
         context_files=[SKELETON_FILE, PATCH_FILE]
@@ -327,21 +388,11 @@ def cmd_apply(args):
     with open(PATCH_FILE, 'r') as f:
         patch_content = f.read()
 
-    # Parse blocks
-    # Format:
-    # <<<< FILE: path/to/file
-    # [search content]
-    # ====
-    # [replace content]
-    # >>>>
-    
-    pattern = r"<<<< FILE: (.*?)\n(.*?)====\n(.*?)>>>>"
+    pattern = r"<<<< FILE: (.*?)\n(.*?)====\n(.*?)\\n>>>>"
     matches = re.findall(pattern, patch_content, re.DOTALL)
     
     if not matches:
         print("No valid Search/Replace blocks found.")
-        print("Checking if it's a legacy git diff...")
-        # Fallback to git apply if it looks like a diff
         if "diff --git" in patch_content:
              try:
                 subprocess.run(["git", "apply", PATCH_FILE], check=True)
@@ -360,8 +411,7 @@ def cmd_apply(args):
         with open(file_path, 'r') as f:
             content = f.read()
             
-        # Normalize line endings for matching
-        search_block = search_block.rstrip() # remove trailing newline from block
+        search_block = search_block.rstrip()
         
         if search_block not in content:
             print(f"Error: Could not find search block in {file_path}")
@@ -385,22 +435,18 @@ def main():
     map_parser = subparsers.add_parser("map", help="Generate the Architecture Skeleton")
     map_parser.add_argument("--roots", nargs="*", default=["."], help="List of root directories to scan")
     
-    index_parser = subparsers.add_parser("index", help="Build the Vector Index")
-    index_parser.add_argument("--roots", nargs="*", default=["."], help="List of root directories to scan")
-    
-    plan_parser = subparsers.add_parser("plan", help="Create an implementation plan")
-    plan_parser.add_argument("task", nargs="?", help="The task description")
+    scout_parser = subparsers.add_parser("scout", help="Find files using Active Retrieval")
+    scout_parser.add_argument("task", nargs="?", help="Task description")
 
     subparsers.add_parser("act", help="Execute the plan (generate code)")
     subparsers.add_parser("review", help="Review the generated code")
-    subparsers.add_parser("apply", help="Apply the generated patch (git apply)")
+    subparsers.add_parser("apply", help="Apply the generated patch")
 
     args = parser.parse_args()
 
     if args.command == "init": cmd_init(args)
     elif args.command == "map": cmd_map(args)
-    elif args.command == "index": cmd_index(args)
-    elif args.command == "plan": cmd_plan(args)
+    elif args.command == "scout": cmd_scout(args)
     elif args.command == "act": cmd_act(args)
     elif args.command == "review": cmd_review(args)
     elif args.command == "apply": cmd_apply(args)
